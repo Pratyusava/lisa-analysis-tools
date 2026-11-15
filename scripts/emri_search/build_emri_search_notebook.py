@@ -4,7 +4,10 @@ Run ``python build_emri_search_notebook.py`` after editing. When the notebook al
 exists, the outputs of every cell whose code is unchanged are carried over, so
 regenerating keeps the executed results and only the cells whose code changed need
 re-executing (they are listed). ``--fresh`` writes an unexecuted notebook instead.
-``N_INITIAL=.. N_POP=.. N_STEPS=..`` set the search-budget placeholders of Sec. 1f.
+``--run=2,4-18,30`` then executes those cells (indices as printed), in that order, in
+one fresh kernel of the notebook's kernelspec (``--kernel=python3``: another), and saves
+their outputs. ``N_INITIAL=.. N_POP=.. N_STEPS=..`` set the search-budget placeholders
+of Sec. 1f.
 """
 
 import nbformat as nbf
@@ -34,7 +37,7 @@ with the modular re-implementation in `lisatools.search.emri`.
 1. **Inject** a FEW Kerr eccentric equatorial EMRI through LISA's TDI response, scaled to a target SNR, into Gaussian noise.
 2. **Segment** the data into short Fourier transforms (SFTs).
 3. **Score** a frequency track with the semi-coherent linear-chirp (Fresnel) statistic, or with Cutler & Bustamante-Rosell's coherent excess-power statistic $H$ (Sec. 4b, `STATISTIC`).
-4. **Parametrise** tracks by an SVD basis of FEW tracks, shifted in time to a trial plunge.
+4. **Parametrise** tracks by an SVD basis of FEW tracks shifted in time to a trial plunge, or by Cutler & Bustamante-Rosell's Chebyshev phase model (Sec. 5, `BASIS`).
 5. **Optimise** the basis coefficients with Lorenzo's Adam + differential-evolution hybrid, once per data duration.
 6. **Background**: repeat on noise-only data, normalise the statistic per duration, fit a Gumbel distribution to the noise maxima, set false-alarm thresholds, and decide detection.
 7. **Compare** statistics on the same injections: localisation and detection versus SNR (Sec. 10).
@@ -77,7 +80,10 @@ from lisatools.search.emri import (
     AdamDE,
     EMRISearch,
     ExcessPowerStatistic,
+    ChebyshevBasis,
+    ChebyshevTrackModel,
     FEWHarmonicTrackModel,
+    few_track_bank,
     FEWInjector,
     FresnelStatistic,
     MatchedFilterStatistic,
@@ -90,6 +96,7 @@ from lisatools.search.emri import (
     Track,
     band_snr,
 )
+from lisatools.sources.emri.chebyshevwave import chebyshev_fit, chebyshev_u
 from lisatools.utils.constants import YRSID_SI
 
 warnings.filterwarnings("ignore", category=DeprecationWarning)
@@ -116,14 +123,12 @@ Units: seconds [s], years [yr] (1 yr $=$ `YRSID_SI` $= 3.15581\times10^{7}$ s), 
 |---|---|
 | `EMRI_SEARCH_DIR` | Lorenzo's EMRI-Search checkout (PSD table, SVD basis file) |
 | `PSD_FILE` | Two-column table $(f, S_n(f))$ of the TDI2 A/E PSD used by the paper |
-| `BASIS_FILE` | Lorenzo's SVD basis (`V_K`, `lb`, `ub`, ...) |
 | `RESULTS_DIR` | Where the run's results are saved |
 """)
 
 code(r"""
 EMRI_SEARCH_DIR = os.environ.get("EMRI_SEARCH_DIR", os.path.expanduser("~/Documents/Research/LISA/EMRI-Search"))
 PSD_FILE = os.path.join(EMRI_SEARCH_DIR, "src/emrisearch/data/TDI2_AE_psd.npy")
-BASIS_FILE = os.path.join(EMRI_SEARCH_DIR, "examples/new_svd_basis_Tsft50000.0_cut20.npz")
 RESULTS_DIR = "results_toy"
 # PAPER: RESULTS_DIR = "results_paper"
 os.makedirs(RESULTS_DIR, exist_ok=True)
@@ -190,33 +195,62 @@ SOURCE = (M1, M2, SPIN, T_PL, E_F)
 """)
 
 md(r"""
-### 1d. SVD track basis
+### 1d. Track basis
 
-| Name | Symbol | Meaning |
+`BASIS` picks how a search track is parametrised (Sec. 5): `"svd"`, Lorenzo's SVD basis of FEW tracks, or
+`"chebyshev"`, Cutler & Bustamante-Rosell's expansion of the inverse chirp rate over a band. Either comes from a file or is
+built from a bank of FEW tracks:
+
+* `BASIS_SOURCE = "file"`: load `BASIS_FILE` (an SVD file holds `V_K`, `lb`, `ub`, `S_K`: Lorenzo's basis or one saved by an
+  earlier build; a Chebyshev file holds the coefficient box and the band).
+* `BASIS_SOURCE = "build"`: draw `N_BANK` FEW $m = 2$ tracks from `SOURCE_PRIOR`, all plunging at `T_REF`; for `"svd"` take
+  the SVD and keep `N_MODES` modes and the coefficient box, for `"chebyshev"` fit each track's coefficients and take their
+  box; save the basis to `BASIS_SAVE`.
+
+| Input | Symbol | Meaning |
 |---|---|---|
-| `BASIS_SOURCE` | | `"lorenzo"`: search with `BASIS_FILE`; `"build"`: search with the basis built in Sec. 5 |
-| `N_BANK` | $N$ | Training tracks drawn from the prior (paper: $10^4$; Lorenzo's file holds 46 371) |
-| `BANK_PRIOR` | | Uniform ranges of $(\log_{10} m_1, m_2, a, e_f)$; training tracks plunge at $T_{\rm ref} = 1$ yr |
-| `N_MODES` | $K$ | Retained singular vectors |
-| `BOX_QUANTILE` | $q$ | Coefficient box $[Q_q, Q_{1-q}]$ per mode (mode 0's upper edge: the maximum), as in Lorenzo's file |
-| `BANK_SEED` | | Seed of the training draws |
-
-The toy searches with Lorenzo's basis: a few hundred training tracks give too narrow a box to reach the source (Sec. 5 shows the check).
+| `T_REF` | $T_{\rm ref}$ | Plunge time of the basis tracks (Lorenzo's file: 1 yr) and anchor time of the Chebyshev model; the basis grid is $t_\alpha = \alpha T_{\rm SFT} < T_{\rm ref}$ |
+| `N_BANK` | $N$ | Tracks in the bank (paper: $10^4$; Lorenzo's file holds 46 371) |
+| `SOURCE_PRIOR` | | Uniform ranges of $(\log_{10} m_1, m_2, a, e_f)$ (paper Table 1); also the source prior of the comparison, Sec. 10 |
+| `BANK_SEED` | | Seed of the draws |
+| `N_MODES` | $K$ | SVD: retained singular vectors |
+| `BOX_QUANTILE` | $q$ | SVD: coefficient box $[Q_q, Q_{1-q}]$ per mode |
+| `FIRST_MODE_MAX` | | SVD: mode 1's upper edge is the bank's maximum instead of $Q_{1-q}$, as in Lorenzo's file |
+| `CHEB_BAND` | $[f_{\min}, f_{\max}]$ | Chebyshev: the band (draft: 3–8 mHz); tracks are zero outside it |
+| `CHEB_N_COEFFS` | $n$ | Chebyshev: coefficients $\alpha_0 \dots \alpha_{n-1}$ (draft: 5) |
+| `CHEB_MARGIN` | | Chebyshev: margin added to the fitted coefficients' range at each end (draft: 20 %) |
+| `CHEB_MIN_SPAN` | | Chebyshev: a bank track enters the box when its fit covers this much of the band's width 2 in $y$ (draft: 1.9) |
+| `CHEB_BOX_SCALE` | | Chebyshev: widen the box about its centre (draft: 1, the catalogue box, or 10) |
+| `CHEB_Y_RANGE` | | Chebyshev search coordinate: the track's $y$ (log frequency in the band) at the end of the stream |
+| `BASIS_SAVE` | | Where a built basis is saved (point `BASIS_FILE` at it to reuse it) |
 """)
 
 code(r"""
-BASIS_SOURCE = "lorenzo"     # PAPER / REPO: "lorenzo" (or "build" with N_BANK = 10_000 .. 46_371)
-N_BANK = 200                 # PAPER: 10_000;  Lorenzo's file: 46_371 tracks
-BANK_PRIOR = {               # PAPER (Table 1)
+BASIS = "svd"                # "svd": Lorenzo's SVD basis of FEW tracks;  "chebyshev": Cutler & Bustamante-Rosell's phase model
+BASIS_SOURCE = "file"        # "file": BASIS_FILE;  "build": from a FEW track bank with the inputs below
+BASIS_FILE = os.path.join(EMRI_SEARCH_DIR, "examples/new_svd_basis_Tsft50000.0_cut20.npz")   # Lorenzo's SVD basis
+T_REF = YRSID_SI             # the basis tracks plunge at T_REF (Lorenzo's file: 1 yr); the Chebyshev anchor time
+# "build": the FEW track bank
+N_BANK = 1_000               # PAPER: 10_000 (~0.25 s per track on a laptop);  Lorenzo's file: 46_371 tracks
+SOURCE_PRIOR = {             # PAPER (Table 1); also the source prior of the comparison (Sec. 10)
     "log10_m1": (np.log10(5e5), np.log10(5e6)),
     "m2": (1.0, 100.0),
     "a": (0.0, 0.998),
     "e_f": (0.0, 0.1),
 }
-N_MODES = 20                 # PAPER / REPO: 20
-BOX_QUANTILE = 0.015         # REPO (exact match to lb / ub in BASIS_FILE); paper text: "symmetric 3 sigma"
 BANK_SEED = 2601
-T_REF = YRSID_SI             # basis tracks plunge at 1 yr
+# "svd"
+N_MODES = 20                 # PAPER / REPO: 20
+BOX_QUANTILE = 0.015         # REPO (matches lb / ub in Lorenzo's file); paper text: "symmetric 3 sigma"
+FIRST_MODE_MAX = True        # REPO: mode 1's upper edge is the maximum of the bank
+# "chebyshev"
+CHEB_BAND = (3e-3, 8e-3)     # CB-R draft: 3-8 mHz
+CHEB_N_COEFFS = 5            # CB-R draft: 5 for the search (9 for its catalogue fits)
+CHEB_MARGIN = 0.2            # CB-R draft: 20 % of each coefficient's range at each end
+CHEB_MIN_SPAN = 1.9          # CB-R draft: a fit must cover 1.9 of the band's width 2 in y
+CHEB_BOX_SCALE = 1.0         # CB-R draft: 1 (catalogue box) or 10 (wide box)
+CHEB_Y_RANGE = (-1.0, 1.0)   # anchor coordinate: the track's y at the end of the stream, anywhere in the band
+BASIS_SAVE = os.path.join(RESULTS_DIR, f"{BASIS}_basis_{N_BANK}.npz")
 """)
 
 md(r"""
@@ -314,7 +348,7 @@ optimiser seeds, same budget), and its detections are thresholded on its **own**
 | `COMPARE_BUDGETS` | Per preset, the search inputs of Sec. 1f it replaces: `"paper_budget"` repeats the sources, noise and optimiser seeds of the `"medium"` preset at SNR 20 with the paper's population and iterations, and redoes the noise background at that budget |
 | `COMPARE_STATISTICS` | Statistics compared (`"fresnel"`, `"H"`) |
 | `COMPARE_SNRS` | Injected SNRs (over `T_SNR`); each source is injected at every SNR with the same noise |
-| `COMPARE_N_SOURCES` | Sources drawn from the Table 1 priors (`BANK_PRIOR`), each plunging at the end of a random duration of the grid |
+| `COMPARE_N_SOURCES` | Sources drawn from the Table 1 priors (`SOURCE_PRIOR`), each plunging at the end of a random duration of the grid |
 | `COMPARE_N_SEEDS` | Optimiser seeds per injection (restarts; also reported as best-of-seeds) |
 | `COMPARE_N_NOISE` | Noise-only data sets searched per statistic for its background |
 | `COMPARE_SEED` | Seed of the source draws, angles and noise |
@@ -591,72 +625,131 @@ plt.legend(); plt.tight_layout()
 
 # --------------------------------------------------------------------------- basis
 md(r"""
-## 5. SVD basis of frequency tracks
+## 5. Track basis
 
-A bank of $N$ FEW $m = 2$ tracks $f_{i,\alpha} = f(t_\alpha;\theta_i)$, all plunging at $T_{\rm ref} = 1$ yr, on the 1-yr segment grid
-$t_\alpha = \alpha T_{\rm SFT}$, $\alpha = 0, \dots, 631$ (the 632nd sample starts a partial segment past the 631 full ones and is set to zero),
-is decomposed and truncated (paper Eqs. 9–10):
+**SVD basis (Speri et al.).** A bank of $N$ FEW $m = 2$ tracks $f_{i,\alpha} = f(t_\alpha;\theta_i)$, all plunging at
+$T_{\rm ref}$, on the segment grid $t_\alpha = \alpha T_{\rm SFT} < T_{\rm ref}$ (632 samples for 1 yr; the segment that does
+not complete before the plunge is set to zero), is decomposed and truncated (paper Eqs. 9–10):
 
 $$
 f_{i,\alpha} = \sum_{p} U_{ip}\, S_p\, V_{p\alpha} \;\approx\; \sum_{p=1}^{K} W_{ip}\, V_{p\alpha}, \qquad W_{ip} = U_{ip} S_p .
 $$
 
 A search track is any $f_\alpha(c) = \sum_p c_p V_{p\alpha}$ with coefficients in the box $c_p \in [\ell_p, u_p]$,
-$\ell_p = Q_{q}(W_{\cdot p})$, $u_p = Q_{1-q}(W_{\cdot p})$ ($u_1 = \max_i W_{i1}$), parametrised by the unit cube
-$\xi \in [0,1]^K$: $c_p = \ell_p + \xi_p (u_p - \ell_p)$.
+$\ell_p = Q_{q}(W_{\cdot p})$, $u_p = Q_{1-q}(W_{\cdot p})$ ($u_1 = \max_i W_{i1}$ with `FIRST_MODE_MAX`), parametrised by the
+unit cube $\xi \in [0,1]^K$: $c_p = \ell_p + \xi_p (u_p - \ell_p)$.
 
-The cell builds a small bank (`N_BANK`) with the paper's priors, then checks two things against Lorenzo's file:
-that his 20 modes span the new tracks, and whether each basis's box contains the injected source.
+**Chebyshev basis (Cutler & Bustamante-Rosell).** Instead of a basis of tracks, the inverse chirp rate is expanded over a
+band. With $y = \ln(f/f_{\rm mid})/\kappa \in [-1, 1]$, $f_{\rm mid} = \sqrt{f_{\min} f_{\max}}$,
+$\kappa = \tfrac12 \ln(f_{\max}/f_{\min})$ (draft Eqs. 13–14),
+
+$$
+\ln \Lambda(y) = \sum_{i=0}^{n-1} \alpha_i\, U_i(y), \qquad \Lambda \equiv f_{\rm mid}^2\, \frac{dt}{df},
+$$
+
+$U_i$ the Chebyshev polynomials of the second kind ($n = 5$). One integration gives $t(f)$ and inverting it the track
+$f(t)$, with $\dot f = f_{\rm mid}^2 / \Lambda$; the track is zero outside the band. The box $[\ell_i, u_i]$ is the range of
+the coefficients fitted to the bank's tracks (least squares of $\ln\Lambda$ on the $U_i$, for tracks covering at least
+`CHEB_MIN_SPAN` of the band) with a `CHEB_MARGIN` margin, widened by `CHEB_BOX_SCALE` (the draft's catalogue and 10× boxes).
+The draft fixes the track's time origin by scanning delays, which only $H$ does; here the placement is a sixth search
+coordinate, the track's $y$ at the end of the stream (`CHEB_Y_RANGE`), which the duration scan of Sec. 6 moves with the
+stream end exactly like the SVD plunge shift. The model itself is LAT's
+`lisatools.sources.emri.chebyshevwave.ChebyshevWave` (Curt Cutler's code, vectorised by Michael Katz and made
+differentiable for the search; `t` in seconds); `ChebyshevTrackModel` only adds the box, the anchor and the segment
+sampling, and the tests check that `chebyshev_fit` reproduces the draft's catalogue coefficients.
+
+The checks below show where the injected source sits in the chosen basis: for the SVD, its track plunging at $T_{\rm ref}$
+projected on the modes (a $\xi_p$ outside $[0, 1]$ means the search cannot represent it exactly); for the Chebyshev model,
+its fitted coefficients against the box, and how well $n$ coefficients reproduce its track over the band.
 """)
 
 code(r"""
-t_basis = np.arange(0.0, YRSID_SI, T_SFT)              # 632 samples, as V_K
-bank_model = FEWHarmonicTrackModel(t_basis, m=2, n=0)
-rng_bank = np.random.default_rng(BANK_SEED)
-lo = np.array([BANK_PRIOR[k][0] for k in ("log10_m1", "m2", "a", "e_f")])
-hi = np.array([BANK_PRIOR[k][1] for k in ("log10_m1", "m2", "a", "e_f")])
-bank = []
-for log10_m1, m2, a, e_f in rng_bank.uniform(lo, hi, size=(N_BANK, 4)):
-    try:
-        f = bank_model((10**log10_m1, m2, a, T_REF / YRSID_SI, e_f)).f
-    except Exception:          # FEW cannot integrate back a full year for this draw
-        continue
-    if f[0] != 0.0:            # keep tracks that span the whole year
-        f[-1] = 0.0            # partial 632nd segment
-        bank.append(f)
-bank = np.array(bank)
-print(elapsed(), f"bank: {len(bank)} of {N_BANK} draws kept")
+t_basis = np.arange(0.0, T_REF, T_SFT)                        # the basis grid (632 samples for T_REF = 1 yr)
+if BASIS_SOURCE == "build":
+    bank = few_track_bank(SOURCE_PRIOR, N_BANK, t_basis, T_REF, seed=BANK_SEED)
+    print(f"{elapsed()} bank: {len(bank.f)} FEW m=2 tracks plunging at T_REF")
+elif BASIS_SOURCE != "file":
+    raise ValueError(f"BASIS_SOURCE must be 'file' or 'build', not {BASIS_SOURCE!r}")
 
-U, S_vals, Vt = np.linalg.svd(bank, full_matrices=False)
-W = U[:, :N_MODES] * S_vals[:N_MODES]
-lb, ub = np.quantile(W, BOX_QUANTILE, axis=0), np.quantile(W, 1 - BOX_QUANTILE, axis=0)
-ub[0] = W[:, 0].max()
-built_basis = SVDBasis(Vt[:N_MODES], lb, ub, S=S_vals[:N_MODES])
-lorenzo_basis = SVDBasis.from_npz(BASIS_FILE)
+if BASIS == "svd":
+    if BASIS_SOURCE == "file":
+        basis = SVDBasis.from_npz(BASIS_FILE)
+        print(f"SVD basis from {BASIS_FILE}")
+    else:
+        basis = SVDBasis.build(bank.f, N_MODES, box_quantile=BOX_QUANTILE, first_mode_max=FIRST_MODE_MAX)
+    if basis.n_samples != t_basis.size:
+        raise ValueError(f"the basis has {basis.n_samples} samples but T_REF / T_SFT give {t_basis.size}")
+    f_lo, f_hi = basis.frequency_range()
+    print(f"{basis.n_modes} modes x {basis.n_samples} samples; the box's tracks start between {f_lo * 1e3:.2f} and "
+          f"{f_hi * 1e3:.2f} mHz (negative starts are dropped from the initial population)")
+elif BASIS == "chebyshev":
+    if BASIS_SOURCE == "file":
+        basis = ChebyshevBasis.from_npz(BASIS_FILE)
+        print(f"Chebyshev basis from {BASIS_FILE}")
+    else:
+        basis = ChebyshevBasis.fit(bank.f, bank.fdot, n_coeffs=CHEB_N_COEFFS, band=CHEB_BAND, margin=CHEB_MARGIN,
+                                   min_span=CHEB_MIN_SPAN, scale=CHEB_BOX_SCALE)
+        print(f"{len(basis.fits)} of {len(bank.f)} bank tracks cover the band and enter the box")
+    print(f"{basis.n_coeffs} coefficients over {basis.band[0] * 1e3:g}-{basis.band[1] * 1e3:g} mHz; "
+          f"box lb = {np.round(basis.lb, 2)}, ub = {np.round(basis.ub, 2)}")
+else:
+    raise ValueError(f"BASIS must be 'svd' or 'chebyshev', not {BASIS!r}")
+if BASIS_SOURCE == "build":
+    basis.save_npz(BASIS_SAVE)
+    print(f"saved to {BASIS_SAVE}")
 
 
-def projection_error(tracks, basis):
-    rec = (tracks @ basis.V.T) @ basis.V
-    return np.linalg.norm(tracks - rec, axis=1) / np.linalg.norm(tracks, axis=1)
+def make_track_model(t_alpha, force_backend):
+    # The search's track model on the segment grid t_alpha (Secs. 6-10): a unit-cube point -> Track.
+    if BASIS == "svd":
+        return SVDTrackModel(basis, t_alpha, T_ref=T_REF, force_backend=force_backend)
+    return ChebyshevTrackModel(basis, t_alpha, T_ref=T_REF, y_range=CHEB_Y_RANGE, force_backend=force_backend)
 
 
-print(f"new tracks on Lorenzo's {lorenzo_basis.n_modes} modes: median rel. error {np.median(projection_error(bank, lorenzo_basis)):.1e}")
-f_src = bank_model((M1, M2, SPIN, 1.0, E_F)).f
-f_src[-1] = 0.0                                      # the source as a 1-yr basis track
-for name, b in (("built", built_basis), ("Lorenzo", lorenzo_basis)):
-    xi = (f_src @ b.V.T - b.lb) / (b.ub - b.lb)
-    print(f"{name:8s} basis: source xi in [{xi.min():.2f}, {xi.max():.2f}]; modes outside the box: {list(np.where((xi < 0) | (xi > 1))[0])}")
-
-basis = lorenzo_basis if BASIS_SOURCE == "lorenzo" else built_basis
-
+# The injected source in this basis: its m=2 track plunging at T_REF, on the basis grid.
+src = FEWHarmonicTrackModel(t_basis, m=2, n=0)((M1, M2, SPIN, T_REF / YRSID_SI, E_F))
+f_src, fdot_src = np.array(src.f), np.array(src.fdot)
+f_src[t_basis + T_SFT > T_REF] = 0.0                            # the segment that does not complete before the plunge
+fdot_src[t_basis + T_SFT > T_REF] = 0.0
 fig, ax = plt.subplots(1, 2, figsize=(11, 3.5))
-ax[0].semilogy(S_vals[:40] / S_vals[0], "o-", label="built bank")
-if lorenzo_basis.S is not None:
-    ax[0].semilogy(lorenzo_basis.S / lorenzo_basis.S[0], "s", mfc="none", label="Lorenzo's file")
-ax[0].set_xlabel("mode p"); ax[0].set_ylabel(r"$S_p / S_1$"); ax[0].legend()
-for i in np.linspace(0, len(bank) - 1, 15, dtype=int):
-    ax[1].plot(t_basis / YRSID_SI, bank[i] * 1e3, lw=0.8)
-ax[1].set_xlabel("t [yr]"); ax[1].set_ylabel("f [mHz]"); ax[1].set_title("training tracks (plunge at 1 yr)")
+if BASIS == "svd":
+    c_src = basis.V @ f_src
+    xi_src = (c_src - basis.lb) / (basis.ub - basis.lb)
+    outside = np.flatnonzero((xi_src < 0) | (xi_src > 1))
+    rel_err = np.linalg.norm(f_src - c_src @ basis.V) / np.linalg.norm(f_src)
+    print(f"injected source: xi in [{xi_src.min():.2f}, {xi_src.max():.2f}], modes outside the box: {outside.tolist()}; "
+          f"projection error {rel_err:.1e}")
+    if basis.S is not None:
+        ax[0].semilogy(np.arange(1, basis.n_modes + 1), basis.S / basis.S[0], "o-")
+    ax[0].set_xlabel("mode p"); ax[0].set_ylabel(r"$S_p / S_1$"); ax[0].set_title("singular values")
+    if BASIS_SOURCE == "build":
+        for i in np.linspace(0, len(bank.f) - 1, 15, dtype=int):
+            ax[1].plot(t_basis / YRSID_SI, bank.f[i] * 1e3, color="grey", lw=0.5, alpha=0.5)
+    ax[1].plot(t_basis / YRSID_SI, f_src * 1e3, "k", lw=3, alpha=0.3, label=r"source track, plunge at $T_{\rm ref}$")
+    ax[1].plot(t_basis / YRSID_SI, (c_src @ basis.V) * 1e3, "C1", lw=1, label=f"its projection on {basis.n_modes} modes")
+    ax[1].set_xlabel("t [yr]"); ax[1].set_ylabel("f [mHz]"); ax[1].legend()
+else:
+    alpha_src, span_src, rms_src = chebyshev_fit(f_src, fdot_src, basis.band, basis.n_coeffs)
+    xi_src = (alpha_src - basis.lb) / (basis.ub - basis.lb)
+    outside = np.flatnonzero((xi_src < 0) | (xi_src > 1))
+    print(f"injected source: alpha = {np.round(alpha_src, 3)}, xi in [{xi_src.min():.2f}, {xi_src.max():.2f}], "
+          f"coefficients outside the box: {outside.tolist()}; the fit covers {span_src / 2:.0%} of the band, "
+          f"rms(ln Lambda) = {rms_src:.1e}")
+    in_band = (f_src >= basis.band[0]) & (f_src <= basis.band[1]) & (fdot_src > 0)
+    y_grid = np.linspace(-1.0, 1.0, 201)
+    U_grid = chebyshev_u(y_grid, basis.n_coeffs)
+    if basis.fits is not None:
+        for a_ in basis.fits[:: max(1, len(basis.fits) // 30)]:
+            ax[0].plot(y_grid, a_ @ U_grid, color="grey", lw=0.5, alpha=0.5)
+    ax[0].plot(basis.y(f_src[in_band]), np.log(basis.f_mid**2 / fdot_src[in_band]), "k", lw=3, alpha=0.3, label="source")
+    ax[0].plot(y_grid, alpha_src @ U_grid, "C1", lw=1, label=f"{basis.n_coeffs}-coefficient fit")
+    ax[0].set_xlabel(r"$y = \ln(f / f_{\rm mid}) / \kappa$"); ax[0].set_ylabel(r"$\ln \Lambda$"); ax[0].legend()
+    ax[0].set_title("inverse chirp rate" + (" (grey: the bank's fits)" if basis.fits is not None else ""))
+    t_mid = np.interp(basis.f_mid, f_src[in_band], t_basis[in_band])       # when the source crosses f_mid
+    t_fit, f_fit, _ = ChebyshevTrackModel(basis, t_basis, T_ref=t_mid, force_backend="cpu").grid(alpha_src, 0.0, t_mid)
+    ax[1].plot(t_basis[in_band] / 86400, f_src[in_band] * 1e3, "k", lw=3, alpha=0.3, label="source track in the band")
+    ax[1].plot(t_fit / 86400, f_fit * 1e3, "C1", lw=1, label="track of the fitted coefficients")
+    ax[1].set_xlabel("t [d]"); ax[1].set_ylabel("f [mHz]"); ax[1].legend()
 plt.tight_layout()
 """)
 
@@ -674,13 +767,14 @@ $$
 then keeps the data's segments; $\dot f_\alpha$ is the central difference of $f_\alpha$ over $t_\alpha$ and
 $\ddot f_\alpha$ (for the mask) that of $\dot f_\alpha$.
 The paper analyses progressively longer streams of $n_k = n_{\min} + 12k$ segments, from $T_{\min} = 0.1$ yr,
-and assumes the plunge at the end of each stream: $T_{\rm pl} = n_k T_{\rm SFT}$.
+and assumes the plunge at the end of each stream: $T_{\rm pl} = n_k T_{\rm SFT}$. The Chebyshev model has no plunge; the same
+shift moves the anchor of its last coordinate (its frequency at the end of the stream) with the stream end.
 """)
 
 code(r"""
 N_MIN = int(T_MIN * YRSID_SI / T_SFT)
 DURATIONS = list(range(N_MIN, N_SEG_TOTAL + 1, DURATION_STEP))
-probe = SVDTrackModel(basis, full.t_alpha, T_ref=T_REF, force_backend="cpu")
+probe = make_track_model(full.t_alpha, "cpu")
 print(f"{len(DURATIONS)} durations [segments]: {DURATIONS}")
 print("plunge shifts:", [probe.shift_for_plunge(n * T_SFT) for n in DURATIONS])
 print(f"source plunges at segment {T_PL * YRSID_SI / T_SFT:.2f}")
@@ -748,10 +842,11 @@ def make_search(stream, n_seg, signal=True, statistic=None, budget=None):
     # The search of the first n_seg segments of `stream` (an EMRIInjection with fixed noise),
     # plunge at the end of the stream; signal=False searches its noise alone. budget overrides search_budget().
     data, stat, t_alpha = make_data_and_statistic(stream, n_seg, signal, statistic)
-    model = SVDTrackModel(basis, t_alpha, T_ref=T_REF, force_backend="jax")
+    model = make_track_model(t_alpha, "jax")
     budget = budget or {}
     search = EMRISearch(data, stat, model, make_optimizer(**budget), n_initial=N_INITIAL,
-                        n_population=search_budget(**budget)["n_population"], initial_kwargs={"f0_range": F0_RANGE},
+                        n_population=search_budget(**budget)["n_population"],
+                        initial_kwargs={"f0_range": F0_RANGE} if BASIS == "svd" else {},
                         spans=H_SPANS if isinstance(stat, ExcessPowerStatistic) else None)
     return search, data, stat
 
@@ -918,8 +1013,8 @@ def draw_sources(n, seed):
     # Table 1 sources, each plunging at the end of a random duration of the grid, starting inside F0_RANGE.
     # Returns the parameters and each source's plunge duration [segments].
     rng = np.random.default_rng(seed)
-    lo_p = np.array([BANK_PRIOR[k][0] for k in ("log10_m1", "m2", "a", "e_f")])
-    hi_p = np.array([BANK_PRIOR[k][1] for k in ("log10_m1", "m2", "a", "e_f")])
+    lo_p = np.array([SOURCE_PRIOR[k][0] for k in ("log10_m1", "m2", "a", "e_f")])
+    hi_p = np.array([SOURCE_PRIOR[k][1] for k in ("log10_m1", "m2", "a", "e_f")])
     sources, plunges = [], []
     while len(sources) < n:
         log10_m1, m2, a, e_f = rng.uniform(lo_p, hi_p)
@@ -986,15 +1081,34 @@ def comparison_tasks(statistic, sources, done_inj, done_noise):
                              keep_history=False)
 
 
-def comparison_settings(statistic, sources):
-    # What a saved comparison must match to be resumed.
+def basis_settings():
+    # What identifies the track basis of Sec. 5 (file, or the build inputs) and its search coordinates.
+    source = BASIS_FILE if BASIS_SOURCE == "file" else (N_BANK, sorted(SOURCE_PRIOR.items()), BANK_SEED, T_REF)
+    if BASIS == "svd":
+        return (BASIS, BASIS_SOURCE, source, (N_MODES, BOX_QUANTILE, FIRST_MODE_MAX) if BASIS_SOURCE == "build" else ())
+    return (BASIS, BASIS_SOURCE, source, (CHEB_BAND, CHEB_N_COEFFS, CHEB_MARGIN, CHEB_MIN_SPAN, CHEB_BOX_SCALE)
+            if BASIS_SOURCE == "build" else (), CHEB_Y_RANGE)
+
+
+def comparison_settings(statistic, sources, with_basis=True):
+    # What a saved comparison must match to be resumed. with_basis=False is the string of files saved before the
+    # basis entered it; those were all made with Lorenzo's SVD file and still load with it.
     stat = (P, WINDOW_ALPHA, MASK) if statistic == "fresnel" else (H_BAND, H_WINDOWS, H_DELAY_STEP, H_NORMALIZATION,
                                                                      H_WINDOW_ALPHA)
     budget = search_budget(**COMPARE_BUDGET)
-    return repr((statistic, stat, np.round(sources, 10).tolist(), COMPARE_SNRS, COMPARE_N_SEEDS, COMPARE_N_NOISE,
-                 COMPARE_SEED, list(DURATIONS), T_SFT, T_DATA, N_INITIAL, budget["n_population"],
-                 budget["n_steps"], budget["patience"],
-                 MIN_IMPROVEMENT, LEARNING_RATE, F_RANGE, P_ELITISM, F0_RANGE))
+    items = (statistic, stat, np.round(sources, 10).tolist(), COMPARE_SNRS, COMPARE_N_SEEDS, COMPARE_N_NOISE,
+             COMPARE_SEED, list(DURATIONS), T_SFT, T_DATA, N_INITIAL, budget["n_population"],
+             budget["n_steps"], budget["patience"],
+             MIN_IMPROVEMENT, LEARNING_RATE, F_RANGE, P_ELITISM, F0_RANGE)
+    return repr(items + ((basis_settings(),) if with_basis else ()))
+
+
+def accepted_settings(statistic, sources):
+    # The settings strings a saved file may carry to be resumed.
+    accepted = {comparison_settings(statistic, sources)}
+    if BASIS == "svd" and BASIS_SOURCE == "file" and BASIS_FILE.endswith("new_svd_basis_Tsft50000.0_cut20.npz"):
+        accepted.add(comparison_settings(statistic, sources, with_basis=False))
+    return accepted
 
 
 def save_atomic(path, **arrays):
@@ -1007,9 +1121,10 @@ def save_atomic(path, **arrays):
 def run_comparison(statistic, sources):
     path = os.path.join(RESULTS_DIR, f"compare_{COMPARE_SCALE}_{statistic}.npz")
     settings = comparison_settings(statistic, sources)
+    accepted = accepted_settings(statistic, sources)
     if COMPARE_RESUME and os.path.exists(path):
         saved = dict(np.load(path))
-        if str(saved.get("settings")) == settings:
+        if str(saved.get("settings")) in accepted:
             print(f"[{statistic}] loaded {path}")
             return saved
         print(f"[{statistic}] {path} was made with other settings: rerunning")
@@ -1023,7 +1138,7 @@ def run_comparison(statistic, sources):
     partial = path.replace(".npz", ".partial.npz")
     if COMPARE_RESUME and os.path.exists(partial):
         saved = dict(np.load(partial))
-        if str(saved["settings"]) == settings:
+        if str(saved["settings"]) in accepted:
             X, best_f, background = saved["X"], saved["best_f"], saved["background"]
             done_inj, done_noise = saved["done_inj"], saved["done_noise"]
             steps = saved["iterations"].tolist()
@@ -1190,6 +1305,35 @@ nb.metadata["kernelspec"] = {"name": "lat-emri", "display_name": "Python (lat-em
 OUT = "emri_search_lorenzo.ipynb"
 
 
+def parse_cells(spec):
+    """``"2,4-18,30"`` -> ``[2, 4, 5, ..., 18, 30]``."""
+    cells = []
+    for part in spec.split(","):
+        a, _, b = part.partition("-")
+        cells.extend(range(int(a), int(b or a) + 1))
+    return cells
+
+
+def execute_cells(nb, indices, kernel_name=None):
+    """Execute the code cells ``indices`` of ``nb``, in that order, in one fresh kernel
+    (the notebook's own kernelspec unless ``kernel_name``), storing their outputs;
+    the cells not listed keep theirs."""
+    import os
+
+    from nbclient import NotebookClient
+
+    client = NotebookClient(nb, timeout=-1, kernel_name=kernel_name or "",
+                            resources={"metadata": {"path": os.getcwd()}})
+    with client.setup_kernel():
+        client.reset_execution_trackers()
+        for i in indices:
+            cell = nb.cells[i]
+            if cell.cell_type != "code":
+                continue
+            print(f"running cell {i}: {cell.source.strip().splitlines()[0][:70]}", flush=True)
+            client.execute_cell(cell, i)
+
+
 def carry_outputs(new, old):
     """Give ``new``'s cells the ids and executed outputs of ``old``'s cells with the same source.
 
@@ -1222,14 +1366,17 @@ if __name__ == "__main__":
     import sys
 
     args = sys.argv[1:]
-    settings = dict(arg.split("=") for arg in args if arg != "--fresh")
+    options = {k: v for k, _, v in (a.partition("=") for a in args if a.startswith("--"))}
+    settings = dict(arg.split("=") for arg in args if not arg.startswith("--"))
     text = nbf.writes(nb)
     for key, default in (("N_INITIAL", "1024"), ("N_POP", "128"), ("N_STEPS", "300")):
         text = text.replace(f"__{key}__", settings.get(key, default))
     out = nbf.reads(text, as_version=4)
-    if os.path.exists(OUT) and "--fresh" not in args:
+    if os.path.exists(OUT) and "--fresh" not in options:
         dropped = carry_outputs(out, nbf.read(OUT, as_version=4))
         print(f"kept the outputs of {OUT}"
               + (f"; code cells without outputs, to re-execute: {dropped}" if dropped else ""))
+    if options.get("--run"):
+        execute_cells(out, parse_cells(options["--run"]), options.get("--kernel"))
     nbf.write(out, OUT)
     print("wrote", OUT)
