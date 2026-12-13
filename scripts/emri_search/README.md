@@ -14,6 +14,8 @@ Bustamante-Rosell's `H` statistic and Chebyshev track model). Everything runs on
 | `make_injections.py` | Injection files for a campaign (FEW sources from the paper's prior), as recipes with checksums |
 | `make_noise.py` | Noise files for a campaign's background, as seeds with checksums |
 | `basis_coverage.py` | How much of the source population each track basis can represent, with no search (basis mismatch per source and variant; ~10 GB per worker, FEW's generator) |
+| `setup_env_lonestar6.sh` | Builds the same environment on TACC Lonestar6 (see *Running on Lonestar6*) |
+| `submit_campaign_lonestar6.sh` | SLURM job: one campaign on one Lonestar6 CPU node |
 
 ## Setup
 
@@ -193,6 +195,74 @@ beat the fit, which is an upper bound on the basis loss). `mismatch_x<k>` uses c
 quick check. A directory accepts only one configuration, and reruns skip the searches whose
 result file exists, so an interrupted campaign continues where it stopped. A data file is an
 `.npz` with `signal` of shape `(n_channels, N)` and `dt`, listed in `inputs.data`.
+
+## Running on Lonestar6 (TACC)
+
+Campaigns run on Lonestar6's CPU nodes (`normal` queue: 128 cores, 256 GB per node). Memory sets
+the parallelism: each process that injects FEW signals needs ~10 GB, so a node runs ~22 workers.
+The search's code is the same as on the Mac.
+
+**1. Clone into `$WORK`** (`$HOME` is too small, and `$SCRATCH` is purged):
+
+```sh
+mkdir -p $WORK/LISA && cd $WORK/LISA
+git clone https://github.com/Pratyusava/lisa-analysis-tools.git
+cd lisa-analysis-tools && git checkout dev
+```
+
+**2. Build the environment** on a compute node (~30 min):
+
+```sh
+idev -p development -N 1 -t 02:00:00
+bash scripts/emri_search/setup_env_lonestar6.sh
+```
+
+It installs Miniforge in `$WORK/miniforge3` (if it is not already there) and creates the
+`lat-emri` env with conda-forge's compilers, so no TACC modules are needed. It runs
+`install.sh` (GPUBackendTools, Eryn and FastEMRIWaveforms are cloned next to this repo) and
+clones EMRI-Search next to the repo too. Still in the `idev` session, verify the build:
+
+```sh
+source $WORK/miniforge3/etc/profile.d/conda.sh && conda activate lat-emri
+export EMRI_SEARCH_DIR=$WORK/LISA/EMRI-Search
+make check
+```
+
+**3. Make the inputs** in the same `idev` session, or in any short job (as in *Running a campaign*):
+
+```sh
+cd scripts/emri_search
+python make_injections.py configs/S_svd.toml --out inj --n 100 --snrs 20 --T-data 1.0
+python make_noise.py configs/S_svd.toml --out noise --n 100 --T-data 1.0
+```
+
+**4. Submit the campaign** from `scripts/emri_search/`:
+
+```sh
+sbatch -J S_svd --export=ALL,CONFIG=configs/S_svd.toml submit_campaign_lonestar6.sh
+sbatch -J H_chebyshev --export=ALL,CONFIG=configs/H_chebyshev.toml submit_campaign_lonestar6.sh
+squeue -u $USER
+```
+
+Results go to `$SCRATCH/emri_search/<config name>/`. At the end of the job, `summary.csv`,
+`summary.npz` and the configuration are copied to `$WORK/emri_search/<config name>/`. `$SCRATCH`
+files untouched for 10 days are purged, so copy anything else you want to keep. A job is limited
+to 48 h. The campaign saves every search as it finishes, so resubmitting the same command
+continues where it stopped. To queue continuations up front:
+
+```sh
+for i in 1 2 3; do
+    sbatch -J S_svd --dependency=singleton --export=ALL,CONFIG=configs/S_svd.toml submit_campaign_lonestar6.sh
+done
+```
+
+`singleton` chains jobs that share a name, so give each campaign its own `-J`.
+
+Other knobs go in `--export`: `STAGES="search background"`, `SETS="statistic.name=H"` (extra
+`--set` overrides), `N_WORKERS`, `GB_PER_WORKER`, `THREADS_PER_WORKER`, `OUT`, `KEEP_DIR` (see
+the script's header). Before a 100-injection campaign, run a small one for an hour. Then check
+with `sacct -j <id> --format=JobID,Elapsed,MaxRSS` and the log's per-task timings that the
+worker count fits in memory and keeps the cores busy.
 
 ## Editing the notebook
 
