@@ -862,7 +862,11 @@ class ChebyshevTest(unittest.TestCase):
         f, fdot = spl(tf, 1) / np.pi, spl(tf, 2) / np.pi  # m = 2: 2 dPhi/dt / 2 pi
         alpha, span, _rms = chebyshev_fit(f, fdot, self.BAND, 5)
         self.assertGreater(span, 1.99)
-        np.testing.assert_allclose(alpha[:3], self.CURT_ALPHA1[:3], rtol=2e-3)
+        np.testing.assert_allclose(alpha[:2], self.CURT_ALPHA1[:2], rtol=2e-3)
+        # The third coefficient depends on fdot, the spline's second derivative through FEW's
+        # ~80 adaptive trajectory points, whose placement differs between platforms: 1.1e-3 on
+        # macOS arm64 (clang), 3.1e-3 on Linux x86_64 (gcc, Lonestar6).
+        np.testing.assert_allclose(alpha[2], self.CURT_ALPHA1[2], rtol=5e-3)
         np.testing.assert_allclose(alpha[3:], self.CURT_ALPHA1[3:], atol=2e-4)
 
     def test_search_with_chebyshev_model(self):

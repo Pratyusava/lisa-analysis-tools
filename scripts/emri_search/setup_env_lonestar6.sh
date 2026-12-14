@@ -14,6 +14,7 @@
 #   MINIFORGE_DIR=$WORK/miniforge3     where Miniforge lives (installed if missing).
 #                                      Not $HOME: its 10 GB quota is too small for the env.
 #   CMAKE_BUILD_PARALLEL_LEVEL=8       compile jobs (keep small on a login node)
+#   EMRI_SEARCH_REF=0f4e834            EMRI-Search commit the parity tests match
 #
 # Re-runnable: an existing Miniforge and env are reused and updated in place.
 # No `set -u`: conda's compiler activate scripts read unset variables.
@@ -116,9 +117,16 @@ SKIP_BBHX=1 SKIP_GBGPU=1 SKIP_PHENTAX=1 "$LAT_DIR/install.sh"
 #    jax_utils, which needs interpax, is imported). optax: the optimiser-parity test.
 #    EMRI-Search also holds the PSD and SVD basis files the configs read.
 pip install jax interpax optax
+#    Pinned: the parity tests reproduce EMRI-Search at EMRI_SEARCH_REF. Release 1.1.0
+#    (2026-10-28) halves det_stat (hh_term lost its /2) and narrows the segment mask
+#    (f < 10 mHz, 1e-13 < fdot < 1e-6, phase error < 0.1), so test_det_stat fails on it.
+EMRI_SEARCH_REF="${EMRI_SEARCH_REF:-0f4e834}"
 if [ ! -d "$DEV_ROOT/EMRI-Search" ]; then
     git clone https://github.com/lorenzsp/EMRI-Search.git "$DEV_ROOT/EMRI-Search"
 fi
+git -C "$DEV_ROOT/EMRI-Search" fetch -q origin
+git -C "$DEV_ROOT/EMRI-Search" checkout -q "$EMRI_SEARCH_REF"
+echo "EMRI-Search at $(git -C "$DEV_ROOT/EMRI-Search" log -1 --format='%h %s')"
 pip install --no-deps -e "$DEV_ROOT/EMRI-Search"
 
 # 5. Validation tools for `make check`.
