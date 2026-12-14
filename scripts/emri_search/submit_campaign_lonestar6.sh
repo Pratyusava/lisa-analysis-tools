@@ -68,13 +68,15 @@ export EMRI_SEARCH_DIR="${EMRI_SEARCH_DIR:-$(dirname "$LAT_DIR")/EMRI-Search}"
 export OMP_NUM_THREADS="$THREADS_PER_WORKER"
 export OPENBLAS_NUM_THREADS="$THREADS_PER_WORKER" MKL_NUM_THREADS="$THREADS_PER_WORKER"
 
-# Cores: the node's, as SLURM allocated them. `nproc` counts only the CPUs this process may
-# run on, and with -n 1 SLURM can confine the launcher (and so every worker it spawns) to a
-# few cores of a node that is ours alone; widen the launcher's CPU set to the whole node.
-cores="${SLURM_CPUS_ON_NODE:-$(nproc --all)}"
-usable=$(nproc)
+# Cores: the node's, as SLURM allocated them. `nproc` counts the CPUs this process may run on,
+# but GNU nproc prints OMP_NUM_THREADS / OMP_THREAD_LIMIT instead when they are set (as they
+# are above), so ask it without them. If the launcher is confined to fewer cores than the
+# node has (every worker it spawns would share them), widen its CPU set.
+usable_cores() { env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc; }
+cores="${SLURM_CPUS_ON_NODE:-$(usable_cores)}"
+usable=$(usable_cores)
 if (( usable < cores )); then
-    if taskset -acp "0-$(( cores - 1 ))" $$ > /dev/null 2>&1 && (( $(nproc) == cores )); then
+    if taskset -acp "0-$(( cores - 1 ))" $$ > /dev/null 2>&1 && (( $(usable_cores) == cores )); then
         echo "CPU set widened from $usable to $cores cores"
     else
         echo "WARNING: confined to $usable of $cores cores and could not widen; sizing by $usable." >&2
