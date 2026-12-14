@@ -35,6 +35,7 @@
 #SBATCH -p normal                 # Lonestar6 CPU nodes: 128 cores, 256 GB
 #SBATCH -N 1
 #SBATCH -n 1                      # one launcher process; it spawns the workers
+#SBATCH -c 128                    # ...on all 128 cores (without it, SLURM confines it to 4)
 #SBATCH -t 48:00:00               # normal queue maximum
 #SBATCH -o %x-%j.out
 ##SBATCH -A <project>             # needed only if you have more than one allocation
@@ -67,10 +68,23 @@ export EMRI_SEARCH_DIR="${EMRI_SEARCH_DIR:-$(dirname "$LAT_DIR")/EMRI-Search}"
 export OMP_NUM_THREADS="$THREADS_PER_WORKER"
 export OPENBLAS_NUM_THREADS="$THREADS_PER_WORKER" MKL_NUM_THREADS="$THREADS_PER_WORKER"
 
+# Cores: the node's, as SLURM allocated them. `nproc` counts only the CPUs this process may
+# run on, and with -n 1 SLURM can confine the launcher (and so every worker it spawns) to a
+# few cores of a node that is ours alone; widen the launcher's CPU set to the whole node.
+cores="${SLURM_CPUS_ON_NODE:-$(nproc --all)}"
+usable=$(nproc)
+if (( usable < cores )); then
+    if taskset -acp "0-$(( cores - 1 ))" $$ > /dev/null 2>&1 && (( $(nproc) == cores )); then
+        echo "CPU set widened from $usable to $cores cores"
+    else
+        echo "WARNING: confined to $usable of $cores cores and could not widen; sizing by $usable." >&2
+        cores=$usable
+    fi
+fi
+
 # Workers: what fits in 90 % of the node's memory, capped by the cores.
 if [ -z "${N_WORKERS:-}" ]; then
     mem_gb=$(awk '/MemTotal/ {printf "%d", $2 / 1048576}' /proc/meminfo)
-    cores=$(nproc)
     by_memory=$(( mem_gb * 9 / 10 / GB_PER_WORKER ))
     by_cores=$(( cores / THREADS_PER_WORKER ))
     N_WORKERS=$(( by_memory < by_cores ? by_memory : by_cores ))
