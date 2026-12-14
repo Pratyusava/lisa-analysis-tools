@@ -66,6 +66,49 @@ conda activate "$ENV_NAME"
 #    No nvcc on the PATH, so LAT and FEW build their CPU backends only.
 export CC="$CONDA_PREFIX/bin/gcc" CXX="$CONDA_PREFIX/bin/g++" FC="$CONDA_PREFIX/bin/gfortran"
 export PKG_CONFIG_PATH="$CONDA_PREFIX/lib/pkgconfig"
+
+# LAPACKE through pkg-config. On Linux, conda-forge's OpenBLAS-backed liblapacke /
+# liblapack / libblas ship the libraries and headers but no lapacke.pc / lapack.pc /
+# blas.pc, so GBT's detection fails and it falls back to downloading and building
+# reference LAPACK into the wheel. That copy's lapacke.pc keeps the build's temporary
+# paths (/tmp/tmp.../wheel/platlib), and FEW's CMake later finds it in site-packages and
+# stops on "non-existent path". Describe conda's libraries instead, and drop any stale
+# lapacke.pc a previous run left in site-packages.
+mkdir -p "$PKG_CONFIG_PATH"
+for lib in blas lapack lapacke; do
+    pc="$PKG_CONFIG_PATH/$lib.pc"
+    if ! pkg-config --exists "$lib" && [ -e "$CONDA_PREFIX/lib/lib$lib.so" ]; then
+        echo "writing $pc (conda's lib$lib.so)"
+        cat > "$pc" <<PC
+prefix=$CONDA_PREFIX
+libdir=\${prefix}/lib
+includedir=\${prefix}/include
+
+Name: $lib
+Description: $lib from conda-forge (OpenBLAS); written by setup_env_lonestar6.sh
+Version: 3.11.0
+Libs: -L\${libdir} -l$lib
+Cflags: -I\${includedir}
+PC
+    fi
+done
+if [ ! -e "$CONDA_PREFIX/include/lapacke.h" ]; then
+    echo "ERROR: $CONDA_PREFIX/include/lapacke.h is missing; conda's LAPACKE is incomplete." >&2
+    exit 1
+fi
+pkg-config --exists lapacke lapack blas || {
+    echo "ERROR: pkg-config still cannot find lapacke / lapack / blas in $PKG_CONFIG_PATH" >&2
+    exit 1
+}
+site_packages="$(python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+find "$site_packages" -path '*pkgconfig/lapacke.pc' 2>/dev/null | while read -r stale; do
+    libdir="$(sed -n 's/^libdir=//p' "$stale")"
+    if [ -n "$libdir" ] && [ ! -d "$libdir" ]; then
+        echo "removing stale $stale (libdir $libdir does not exist)"
+        rm -f "$stale"
+    fi
+done
+
 SKIP_BBHX=1 SKIP_GBGPU=1 SKIP_PHENTAX=1 "$LAT_DIR/install.sh"
 
 # 4. Search extras: JAX (CPU), plus Lorenzo Speri's reference package for the parity tests
